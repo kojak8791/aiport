@@ -1,0 +1,7 @@
+# aiport packages contain session transcripts: never commit them
+*.aipt
+
+# build output
+/dist/
+/aiport
+/aiport.exe
