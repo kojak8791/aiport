@@ -66,8 +66,11 @@ func exportFixture(t *testing.T) (string, *Manifest) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Manifest.Files) != 4 {
-		t.Fatalf("files in package = %d, want 4: %+v", len(res.Manifest.Files), res.Manifest.Files)
+	if len(res.Manifest.Files) != 5 || res.Manifest.MemoryFiles() != 1 {
+		t.Fatalf("files in package = %d, want 5 (1 memory): %+v", len(res.Manifest.Files), res.Manifest.Files)
+	}
+	if p.MemoryFiles != 1 || len(p.Extras) != 0 {
+		t.Fatalf("memory files = %d, extras = %v", p.MemoryFiles, p.Extras)
 	}
 	return out, m
 }
@@ -167,14 +170,33 @@ func TestExportImportRoundTripToUnix(t *testing.T) {
 	if fh, _ := os.ReadFile(filepath.Join(dst.FileHistoryDir(), fixtureID, "abc@v1")); string(fh) != "old file content" {
 		t.Errorf("file history = %q", fh)
 	}
-	if _, err := os.Stat(filepath.Join(wantDir, "memory")); err == nil {
-		t.Error("memory must not be exported")
+	memFile := filepath.Join(wantDir, "memory", "note.md")
+	if b, _ := os.ReadFile(memFile); string(b) != "memo" {
+		t.Errorf("memory not imported: %q", b)
+	}
+	if len(res.Memory) != 1 || res.Memory[0].Status != StatusImported || res.Memory[0].Path != "note.md" {
+		t.Errorf("memory result = %+v", res.Memory)
 	}
 
 	// Importing again is a no-op.
 	res, err = Import(ImportOptions{Home: dst, Package: pkg, TargetRoot: target, TargetOS: "darwin"})
-	if err != nil || res.Sessions[0].Status != StatusUnchanged {
+	if err != nil || res.Sessions[0].Status != StatusUnchanged || res.Memory[0].Status != StatusUnchanged {
 		t.Fatalf("re-import: %v %+v", err, res)
+	}
+
+	// Memory that differs locally is kept, and does not block the import.
+	mustWrite(t, memFile, []byte("memo, updated on this machine"))
+	res, err = Import(ImportOptions{Home: dst, Package: pkg, TargetRoot: target, TargetOS: "darwin"})
+	if err != nil || res.Memory[0].Status != StatusKeptLocal {
+		t.Fatalf("memory kept-local: %v %+v", err, res.Memory)
+	}
+	if b, _ := os.ReadFile(memFile); string(b) != "memo, updated on this machine" {
+		t.Error("local memory must be kept")
+	}
+	// --no-memory ignores it entirely.
+	res, err = Import(ImportOptions{Home: dst, Package: pkg, TargetRoot: target, TargetOS: "darwin", SkipMemory: true})
+	if err != nil || len(res.Memory) != 0 {
+		t.Fatalf("skip memory: %v %+v", err, res.Memory)
 	}
 
 	// Local changes => conflict, nothing written.
@@ -202,6 +224,16 @@ func TestExportImportRoundTripToUnix(t *testing.T) {
 	bk, err := os.ReadFile(filepath.Join(res.BackupDir, "projects", filepath.Base(wantDir), fixtureID+".jsonl"))
 	if err != nil || !strings.Contains(string(bk), "continued here") {
 		t.Errorf("backup missing: %v", err)
+	}
+	// Overwrite also replaces differing memory, keeping a backup.
+	if res.Memory[0].Status != StatusOverwritten {
+		t.Errorf("memory status on overwrite = %s", res.Memory[0].Status)
+	}
+	if b, _ := os.ReadFile(memFile); string(b) != "memo" {
+		t.Error("memory not overwritten")
+	}
+	if b, _ := os.ReadFile(filepath.Join(res.BackupDir, "projects", filepath.Base(wantDir), "memory", "note.md")); string(b) != "memo, updated on this machine" {
+		t.Errorf("memory backup = %q", b)
 	}
 	// No temp files left behind.
 	filepath.WalkDir(dst.Dir, func(p string, d os.DirEntry, err error) error {
@@ -264,6 +296,8 @@ func TestValidatePackagePath(t *testing.T) {
 		{Path: "sessions/abc.jsonl", Kind: KindSession, SessionID: "abc"},
 		{Path: "sessions/abc/subagents/a.jsonl", Kind: KindSessionData, SessionID: "abc"},
 		{Path: "file-history/abc/x@v1", Kind: KindFileHistory, SessionID: "abc"},
+		{Path: "project/memory/MEMORY.md", Kind: KindMemory},
+		{Path: "project/memory/sub/note.md", Kind: KindMemory},
 	}
 	for _, f := range ok {
 		if err := validatePackagePath(f); err != nil {
@@ -278,6 +312,10 @@ func TestValidatePackagePath(t *testing.T) {
 		{Path: "sessions/other/x", Kind: KindSessionData, SessionID: "abc"},
 		{Path: "file-history/abc/C:/x", Kind: KindFileHistory, SessionID: "abc"},
 		{Path: "sessions/..jsonl", Kind: KindSession, SessionID: ".."},
+		{Path: "project/memory/../../../x", Kind: KindMemory},
+		{Path: "project/other/x", Kind: KindMemory},
+		{Path: "project/memory/x", Kind: KindMemory, SessionID: "abc"},
+		{Path: "sessions/abc.jsonl", Kind: KindSession},
 	}
 	for _, f := range bad {
 		if err := validatePackagePath(f); err == nil {

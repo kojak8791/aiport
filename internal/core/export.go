@@ -26,9 +26,11 @@ type ExportOptions struct {
 	SessionIDs []string
 	// SkipFileHistory leaves out ~/.claude/file-history/<id> (checkpoints).
 	SkipFileHistory bool
-	AiportVersion   string
-	ClaudeVersion   string
-	Now             time.Time
+	// SkipMemory leaves out the project auto-memory folder.
+	SkipMemory    bool
+	AiportVersion string
+	ClaudeVersion string
+	Now           time.Time
 	// SourceOS overrides runtime.GOOS (for tests).
 	SourceOS string
 }
@@ -38,6 +40,17 @@ type ExportResult struct {
 	Output   string    `json:"output"`
 	Size     int64     `json:"size"`
 	Manifest *Manifest `json:"manifest"`
+}
+
+// MemoryFiles counts the project memory files in the package.
+func (m *Manifest) MemoryFiles() int {
+	n := 0
+	for _, f := range m.Files {
+		if f.Kind == KindMemory {
+			n++
+		}
+	}
+	return n
 }
 
 // Export writes the sessions of a project to a new .aipt package. Session
@@ -130,6 +143,11 @@ func Export(opts ExportOptions) (*ExportResult, error) {
 			if err := addTree(zw, fh, "file-history/"+s.ID, KindFileHistory, s.ID, &m.Files); err != nil {
 				return nil, err
 			}
+		}
+	}
+	if !opts.SkipMemory {
+		if err := addTree(zw, filepath.Join(p.Dir, "memory"), memoryZipDir, KindMemory, "", &m.Files); err != nil {
+			return nil, err
 		}
 	}
 	mdata, err := json.MarshalIndent(m, "", "  ")

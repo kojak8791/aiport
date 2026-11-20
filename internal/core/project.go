@@ -28,8 +28,11 @@ type Project struct {
 	Models     []string   `json:"models"`
 	// Sessions is sorted by last activity, most recent first.
 	Sessions []*SessionInfo `json:"sessions"`
-	// Extras lists entries of the project folder that are not sessions
-	// (e.g. "memory/", "sessions-index.json"). They are not exported.
+	// MemoryFiles counts the files of the project auto-memory ("memory/"),
+	// which is exported together with the sessions.
+	MemoryFiles int `json:"memoryFiles"`
+	// Extras lists other entries of the project folder that are not
+	// sessions (e.g. "sessions-index.json"). They are not exported.
 	Extras   []string  `json:"extras,omitempty"`
 	Warnings []Warning `json:"warnings,omitempty"`
 }
@@ -148,6 +151,13 @@ func LoadProject(dir string) (*Project, error) {
 			}
 		case e.IsDir() && sessionIDs[name]:
 			// session data folder (subagents, tool-results): part of the session
+		case e.IsDir() && name == "memory":
+			_ = filepath.WalkDir(filepath.Join(dir, name), func(_ string, d os.DirEntry, err error) error {
+				if err == nil && d.Type().IsRegular() {
+					p.MemoryFiles++
+				}
+				return nil
+			})
 		case e.IsDir():
 			p.Extras = append(p.Extras, name+"/")
 		default:

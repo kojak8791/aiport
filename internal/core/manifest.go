@@ -58,13 +58,16 @@ const (
 	KindSession     = "session"      // sessions/<id>.jsonl
 	KindSessionData = "session-data" // sessions/<id>/... (subagents, tool results)
 	KindFileHistory = "file-history" // file-history/<id>/...
+	KindMemory      = "memory"       // project/memory/... (project auto-memory, no session)
 )
+
+const memoryZipDir = "project/memory"
 
 // ManifestFile describes every file stored in the package.
 type ManifestFile struct {
 	Path      string    `json:"path"`
 	Kind      string    `json:"kind"`
-	SessionID string    `json:"sessionId"`
+	SessionID string    `json:"sessionId,omitempty"` // empty for project-level files
 	Size      int64     `json:"size"`
 	SHA256    string    `json:"sha256"`
 	ModTime   time.Time `json:"modTime"`

@@ -64,8 +64,20 @@ type ImportOptions struct {
 	TargetOS   string
 	Conflict   ConflictPolicy
 	SessionIDs []string
+	// SkipMemory ignores the project memory files in the package.
+	SkipMemory bool
 	DryRun     bool
 	Now        time.Time
+}
+
+// StatusKeptLocal: a memory file exists locally with different content and
+// was kept (memory is merged additively, never replaced silently).
+const StatusKeptLocal = "kept-local"
+
+// ImportedMemory reports what happened to one project memory file.
+type ImportedMemory struct {
+	Path   string `json:"path"` // relative to the memory folder, slash-separated
+	Status string `json:"status"`
 }
 
 // ImportedSession reports what happened to one session.
@@ -85,6 +97,7 @@ type ImportResult struct {
 	TargetDir    string            `json:"targetDir"`
 	CreatedDir   bool              `json:"createdDir"`
 	Sessions     []ImportedSession `json:"sessions"`
+	Memory       []ImportedMemory  `json:"memory"`
 	FilesWritten int               `json:"filesWritten"`
 	BackupDir    string            `json:"backupDir,omitempty"`
 	DryRun       bool              `json:"dryRun"`
@@ -176,7 +189,7 @@ func Import(opts ImportOptions) (*ImportResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	res := &ImportResult{Package: opts.Package, Manifest: m, DryRun: opts.DryRun, Sessions: []ImportedSession{}}
+	res := &ImportResult{Package: opts.Package, Manifest: m, DryRun: opts.DryRun, Sessions: []ImportedSession{}, Memory: []ImportedMemory{}}
 
 	// Select sessions.
 	selected := map[string]bool{}
@@ -211,7 +224,11 @@ func Import(opts ImportOptions) (*ImportResult, error) {
 			return nil, err
 		}
 		known[mf.Path] = true
-		if !selected[mf.SessionID] {
+		if mf.Kind == KindMemory {
+			if opts.SkipMemory {
+				continue
+			}
+		} else if !selected[mf.SessionID] {
 			continue
 		}
 		zf, ok := entries[mf.Path]
@@ -323,6 +340,33 @@ func Import(opts ImportOptions) (*ImportResult, error) {
 			SessionID: ms.SessionID, Status: status, Title: ms.Title, Last: ms.LastTimestamp, Path: dst,
 		})
 	}
+	// Project memory: merged additively. A file that differs locally is kept,
+	// unless the user asked to overwrite.
+	memStatus := map[string]string{}
+	for _, mf := range files {
+		if mf.Kind != KindMemory {
+			continue
+		}
+		dst, _ := destinationFor(mf, opts.Home, targetDir)
+		status := StatusImported
+		if fileExists(dst) {
+			local, err := hashFile(dst)
+			if err != nil {
+				return nil, err
+			}
+			switch {
+			case local == mf.SHA256:
+				status = StatusUnchanged
+			case opts.Conflict == ConflictOverwrite:
+				status = StatusOverwritten
+			default:
+				status = StatusKeptLocal
+			}
+		}
+		memStatus[mf.Path] = status
+		res.Memory = append(res.Memory, ImportedMemory{Path: strings.TrimPrefix(mf.Path, memoryZipDir+"/"), Status: status})
+	}
+
 	if len(conflicts) > 0 && !opts.DryRun {
 		return res, &ConflictError{SessionIDs: conflicts}
 	}
@@ -348,6 +392,12 @@ func Import(opts ImportOptions) (*ImportResult, error) {
 	sort.SliceStable(files, func(i, j int) bool { return files[i].Kind != KindSession && files[j].Kind == KindSession })
 	for _, mf := range files {
 		st := status[mf.SessionID]
+		if mf.Kind == KindMemory {
+			st = memStatus[mf.Path]
+			if st != StatusImported && st != StatusOverwritten {
+				continue
+			}
+		}
 		if st == StatusSkipped || st == StatusConflict {
 			continue
 		}
@@ -423,6 +473,9 @@ func destinationFor(mf ManifestFile, home Home, targetDir string) (string, bool)
 	case KindSessionData:
 		rel := strings.TrimPrefix(mf.Path, "sessions/")
 		return filepath.Join(targetDir, filepath.FromSlash(rel)), strings.HasSuffix(rel, ".jsonl")
+	case KindMemory:
+		rel := strings.TrimPrefix(mf.Path, "project/") // memory/...
+		return filepath.Join(targetDir, filepath.FromSlash(rel)), false
 	default: // KindFileHistory
 		rel := strings.TrimPrefix(mf.Path, "file-history/")
 		return filepath.Join(home.FileHistoryDir(), filepath.FromSlash(rel)), false
@@ -431,7 +484,11 @@ func destinationFor(mf ManifestFile, home Home, targetDir string) (string, bool)
 
 func validatePackagePath(mf ManifestFile) error {
 	bad := func() error { return fmt.Errorf("package contains an unsafe path: %q", mf.Path) }
-	if !validID(mf.SessionID) {
+	if mf.Kind == KindMemory {
+		if mf.SessionID != "" {
+			return bad()
+		}
+	} else if !validID(mf.SessionID) {
 		return fmt.Errorf("package contains an invalid session id: %q", mf.SessionID)
 	}
 	p := mf.Path
@@ -454,6 +511,8 @@ func validatePackagePath(mf ManifestFile) error {
 		prefix = "sessions/" + mf.SessionID + "/"
 	case KindFileHistory:
 		prefix = "file-history/" + mf.SessionID + "/"
+	case KindMemory:
+		prefix = memoryZipDir + "/"
 	default:
 		return fmt.Errorf("package contains an unknown file kind %q", mf.Kind)
 	}

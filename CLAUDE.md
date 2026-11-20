@@ -109,8 +109,10 @@ double-checked on macOS.
   (+ `.meta.json`) and `tool-results/*.txt`: they belong to the session and are exported.
 - `~/.claude/file-history/<id>/` holds the backups used for rewind; `file-history-snapshot`
   records have `trackedFileBackups` keys with paths relative to the project root.
-- `projects/<folder>/memory/` (auto-memory) and `sessions-index.json` (older format) are
-  project extras: listed by `info`, not exported.
+- `projects/<folder>/memory/` is the project auto-memory (`MEMORY.md` + topic files).
+  Sessions refer to it, so it is exported (project-level, not per session) and merged on
+  import. `sessions-index.json` (older format) is a project extra: listed by `info`, not
+  exported.
 - Claude Code deletes transcripts older than `cleanupPeriodDays` (default 30, judged by
   mtime) at startup: imported files therefore get the import time as mtime.
 
@@ -163,6 +165,7 @@ manifest.json
 sessions/<session-id>.jsonl     # UNTOUCHED copies from the source
 sessions/<session-id>/...       # subagents, tool results
 file-history/<session-id>/...   # rewind checkpoints (optional, --no-file-history)
+project/memory/...              # project auto-memory (optional, --no-memory)
 ```
 
 `manifest.json` contains:
@@ -207,7 +210,6 @@ Rules:
   `--on-conflict skip|overwrite` (overwrite keeps a backup). "Import as a copy" is not
   implemented (it requires new session IDs).
 - Remapping of paths into `~/.claude` (see above): to be confirmed.
-- Exporting the project `memory/` folder: currently excluded.
 
 ## Tests
 
@@ -225,6 +227,7 @@ Rules:
    to verify).
 2. ~~`aiport info`.~~
 3. ~~`.aipt` format + `export` (with the Claude Code version in the manifest).~~
-4. ~~`import` with path rewriting, then `--resume`.~~ To validate end-to-end Windows → Mac.
+4. ~~`import` with path rewriting, then `--resume`.~~ Validated Windows → Mac: imported
+   sessions resume with `claude --resume` (`aiport import --resume` still to try).
 5. Multi-platform release (GoReleaser + GitHub Actions).
 6. Possibly a TUI; later, support for other CLI agents (the name is deliberately agnostic).

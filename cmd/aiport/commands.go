@@ -151,6 +151,9 @@ func (a *app) cmdInfo(args []string) error {
 	fmt.Fprintln(w, p.s(sDim, fmt.Sprintf("in %s · out %s · cache %s write / %s read · %s",
 		humanCount(tk.Input), humanCount(tk.Output), humanCount(tk.CacheCreation), humanCount(tk.CacheRead),
 		orDash(strings.Join(models, ", ")))))
+	if pr.MemoryFiles > 0 {
+		fmt.Fprintln(w, p.s(sDim, "memory: "+plural(pr.MemoryFiles, "file")))
+	}
 	if len(pr.Extras) > 0 {
 		fmt.Fprintln(w, p.s(sDim, "not exported: "+strings.Join(pr.Extras, ", ")))
 	}
@@ -188,6 +191,7 @@ func (a *app) cmdExport(args []string) error {
 	var sessions stringList
 	fs.Var(&sessions, "session", "export only this session (ID or prefix; repeatable)")
 	noHistory := fs.Bool("no-file-history", false, "do not include file checkpoints (~/.claude/file-history)")
+	noMemory := fs.Bool("no-memory", false, "do not include the project auto-memory (memory/)")
 	pos, err := parseInterspersed(fs, args)
 	if err != nil {
 		return err
@@ -214,7 +218,7 @@ func (a *app) cmdExport(args []string) error {
 	}
 	opts := core.ExportOptions{
 		Home: a.home, Project: pr, Output: output, SessionIDs: sessions,
-		SkipFileHistory: *noHistory, AiportVersion: version, ClaudeVersion: a.claudeVersion(),
+		SkipFileHistory: *noHistory, SkipMemory: *noMemory, AiportVersion: version, ClaudeVersion: a.claudeVersion(),
 	}
 	var res *core.ExportResult
 	work := func() (err error) { res, err = core.Export(opts); return err }
@@ -230,8 +234,12 @@ func (a *app) cmdExport(args []string) error {
 		return a.printJSON(res)
 	}
 	p := a.out
+	what := plural(len(res.Manifest.Sessions), "session")
+	if n := res.Manifest.MemoryFiles(); n > 0 {
+		what += " + memory (" + plural(n, "file") + ")"
+	}
 	fmt.Fprintf(a.stdout, "%s %s departed: %s → %s %s\n", p.s(sGreen, "✓"), p.s(sBCyan, pr.Name),
-		plural(len(res.Manifest.Sessions), "session"), tildePath(res.Output), p.s(sGray, "("+humanBytes(res.Size)+")"))
+		what, tildePath(res.Output), p.s(sGray, "("+humanBytes(res.Size)+")"))
 	fmt.Fprintln(a.stdout, p.s(sDim, "  keep it private: it may contain secrets from your sessions"))
 	return nil
 }
@@ -294,6 +302,7 @@ func (a *app) cmdImport(args []string) error {
 	to := fs.String("to", "", "local clone of the project (default: found through the git remote)")
 	onConflict := fs.String("on-conflict", "fail", "when a session exists locally with different content: fail, skip or overwrite (a backup is kept)")
 	dryRun := fs.Bool("dry-run", false, "verify the package and show what would happen, without writing")
+	noMemory := fs.Bool("no-memory", false, "do not import the project auto-memory")
 	var sessions stringList
 	fs.Var(&sessions, "session", "import only this session (ID or prefix; repeatable)")
 	fs.Bool("resume", false, "after the import, run \"claude --resume\" on the most recent (or given) session")
@@ -324,7 +333,7 @@ func (a *app) cmdImport(args []string) error {
 	}
 	opts := core.ImportOptions{
 		Home: a.home, Package: pos[0], TargetRoot: *to, CWD: a.cwd, Projects: projects,
-		Conflict: policy, SessionIDs: sessions, DryRun: *dryRun,
+		Conflict: policy, SessionIDs: sessions, SkipMemory: *noMemory, DryRun: *dryRun,
 	}
 	var res *core.ImportResult
 	work := func() (err error) { res, err = core.Import(opts); return err }
@@ -387,8 +396,17 @@ func (a *app) printImport(res *core.ImportResult) {
 			changed = append(changed, s)
 		}
 	}
+	memCounts := map[string]int{}
+	for _, f := range res.Memory {
+		memCounts[f.Status]++
+	}
+	memChanged := memCounts[core.StatusImported]+memCounts[core.StatusOverwritten] > 0
 	name, where := p.s(sBCyan, m.Source.ProjectName), tildePath(res.TargetRoot)
 	switch {
+	case memChanged && len(changed) == 0 && res.DryRun:
+		fmt.Fprintf(w, "%s %s sessions are up to date in %s, memory would be updated %s\n", p.s(sYellow, "dry run:"), name, where, from)
+	case memChanged && len(changed) == 0:
+		fmt.Fprintf(w, "%s %s sessions are up to date in %s, memory updated %s\n", p.s(sGreen, "✓"), name, where, from)
 	case len(changed) == 0 && res.DryRun:
 		fmt.Fprintf(w, "%s %s is already up to date in %s, nothing to do %s\n", p.s(sYellow, "dry run:"), name, where, from)
 	case len(changed) == 0:
@@ -417,6 +435,25 @@ func (a *app) printImport(res *core.ImportResult) {
 		}
 	}
 	fmt.Fprintln(w, "  "+strings.Join(parts, p.s(sGray, " · ")))
+	if len(res.Memory) > 0 {
+		var mp []string
+		for _, st := range []string{core.StatusImported, core.StatusOverwritten, core.StatusUnchanged, core.StatusKeptLocal} {
+			if n := memCounts[st]; n > 0 {
+				mp = append(mp, statusLabel(p, st)+" "+fmt.Sprint(n))
+			}
+		}
+		fmt.Fprintln(w, "  "+p.s(sDim, "memory:")+" "+strings.Join(mp, p.s(sGray, " · ")))
+		if n := memCounts[core.StatusKeptLocal]; n > 0 {
+			var kept []string
+			for _, f := range res.Memory {
+				if f.Status == core.StatusKeptLocal {
+					kept = append(kept, f.Path)
+				}
+			}
+			fmt.Fprintln(w, p.s(sDim, fmt.Sprintf("  kept the local version of %s (it differs); --on-conflict overwrite replaces it, with a backup",
+				strings.Join(kept, ", "))))
+		}
+	}
 	if res.BackupDir != "" {
 		fmt.Fprintln(w, p.s(sDim, "  backup of overwritten files: "+tildePath(res.BackupDir)))
 	}
@@ -431,7 +468,7 @@ func statusLabel(p painter, st string) string {
 		return p.s(sGreen, st)
 	case core.StatusOverwritten:
 		return p.s(sMagenta, st)
-	case core.StatusSkipped:
+	case core.StatusSkipped, core.StatusKeptLocal:
 		return p.s(sYellow, st)
 	case core.StatusConflict:
 		return p.s(sRed, st)

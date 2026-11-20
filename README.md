@@ -43,7 +43,11 @@ Every command accepts `--json` for machine-readable output. `list` and `info` ar
 aiport export stilo -o ~/Dropbox/stilo.aipt
 aiport export 2 --session 8250729b        # a single session (ID or prefix)
 aiport export --no-file-history           # leave out file checkpoints
+aiport export --no-memory                 # leave out the project auto-memory
 ```
+
+The package also carries the project's auto-memory (`~/.claude/projects/<project>/memory`,
+with `MEMORY.md`), which the sessions refer to.
 
 ### import
 
@@ -66,6 +70,10 @@ because you continued it on both machines. By default, the import stops and writ
 Choose what to do with `--on-conflict skip` (keep the local session) or
 `--on-conflict overwrite` (replace it). Overwritten files are first copied to
 `~/.claude/aiport-backups/`.
+
+**Memory** is merged, not replaced: missing memory files are added. A memory file that
+differs locally is kept, and aiport tells you. With `--on-conflict overwrite`, aiport
+replaces it and keeps a backup. `--no-memory` leaves the local memory alone.
 
 `--resume` needs the `claude` command in `PATH`. Everything else works without Claude Code
 installed.
@@ -92,13 +100,14 @@ manifest.json                 formatVersion, source machine, project root, git r
 sessions/<id>.jsonl           transcripts, byte-for-byte
 sessions/<id>/...             subagent transcripts and large tool results
 file-history/<id>/...         file checkpoints used by rewind (optional)
+project/memory/...            the project's auto-memory (optional)
 ```
 
 ## Caveats
 
 - Claude Code's session format is internal and undocumented, so it can change between
   versions. aiport parses it leniently and records the Claude Code version in each package.
-- The project's auto-memory folder (`~/.claude/projects/<project>/memory`) is not exported.
+- Memory files are copied as they are: paths written inside them are not rewritten.
 
 ## Building
 
