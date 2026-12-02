@@ -35,8 +35,12 @@ Code, identifiers, comments, CLI messages, documentation and commit messages are
 - Cross-compiled for macOS (arm64, amd64), Linux (amd64, arm64), Windows (amd64, arm64).
   Releases with GoReleaser (`.goreleaser.yaml`) via GitHub Actions; distribution through
   Homebrew, Scoop/winget planned.
-- Minimal dependencies: currently **stdlib only** (subcommands use `flag`). Propose before
-  adding any dependency.
+- Minimal dependencies: the CLI module is **stdlib only** (subcommands use `flag`). Propose
+  before adding any dependency.
+- The desktop GUI is a **separate module** in `gui/` (`github.com/kojak8791/aiport/gui`,
+  `replace` to `../`), built with [MyGO](https://mygo.run) (native UI, no cgo): its
+  dependencies never reach the CLI's `go.mod`. Run its tests from `gui/` (`go test ./...`
+  at the root does not include it).
 
 ## Architecture
 
@@ -46,12 +50,13 @@ aiport/
   internal/core/       # all the logic: discovery, session parsing, statistics,
                        # export/import, path rewriting. No user I/O.
   internal/claudecli/  # invokes the external `claude` command, behind an interface
+  gui/                 # desktop app (own go.mod, MyGO): drop an .aipt, preview, import
   testdata/            # ANONYMIZED session fixtures
 ```
 
 Rules:
 - **The core never prints and never reads stdin.** It returns data structures and errors.
-  A TUI (Bubble Tea) or a desktop app (Wails) could later sit on top of the same core.
+  The desktop app in `gui/` sits on top of the same core.
 - Long operations (`Export`, `Import`, `ReadTranscript`) take a `context.Context` and stop
   cleanly when it is cancelled; `Export` and `Import` report `Progress` events (phase,
   files, bytes) through an optional callback. The CLI cancels them on Ctrl-C.
