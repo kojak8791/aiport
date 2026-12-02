@@ -1,0 +1,10 @@
+{
+  "name": "aiport",
+  "slug": "aiport-gui",
+  "identifier": "io.github.kojak8791.aiport",
+  "version": "0.1.0",
+  "copyright": "© 2026 Alessio Coggiola",
+  "license": "MIT",
+  "icon": "resources/icon.png",
+  "out": "build"
+}

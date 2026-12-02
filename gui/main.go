@@ -64,6 +64,10 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// A packaged app knows its version (mygo.json, or mygo build -version).
+	if v := mygo.App.Version(); version == "dev" && v != "" {
+		version = v
+	}
 	a := newApp(home)
 	mygo.App.WhenReady(func() {
 		a.win = mygo.NewWindow(mygo.WindowOptions{
