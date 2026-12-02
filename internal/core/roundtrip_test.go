@@ -3,6 +3,7 @@ package core
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -56,7 +57,7 @@ func exportFixture(t *testing.T) (string, *Manifest) {
 	t.Helper()
 	home, p := setupSource(t)
 	out := filepath.Join(t.TempDir(), "demo.aipt")
-	res, err := Export(ExportOptions{Home: home, Project: p, Output: out, AiportVersion: "test", SourceOS: "windows"})
+	res, err := Export(context.Background(), ExportOptions{Home: home, Project: p, Output: out, AiportVersion: "test", SourceOS: "windows"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +116,7 @@ func TestExportImportRoundTripToUnix(t *testing.T) {
 	dst := Home{Dir: filepath.Join(t.TempDir(), "claude-mac")}
 	target := filepath.Join(t.TempDir(), "demo")
 	os.MkdirAll(target, 0o755)
-	res, err := Import(ImportOptions{Home: dst, Package: pkg, TargetRoot: target, TargetOS: "darwin"})
+	res, err := Import(context.Background(), ImportOptions{Home: dst, Package: pkg, TargetRoot: target, TargetOS: "darwin"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,14 +180,14 @@ func TestExportImportRoundTripToUnix(t *testing.T) {
 	}
 
 	// Importing again is a no-op.
-	res, err = Import(ImportOptions{Home: dst, Package: pkg, TargetRoot: target, TargetOS: "darwin"})
+	res, err = Import(context.Background(), ImportOptions{Home: dst, Package: pkg, TargetRoot: target, TargetOS: "darwin"})
 	if err != nil || res.Sessions[0].Status != StatusUnchanged || res.Memory[0].Status != StatusUnchanged {
 		t.Fatalf("re-import: %v %+v", err, res)
 	}
 
 	// Memory that differs locally is kept, and does not block the import.
 	mustWrite(t, memFile, []byte("memo, updated on this machine"))
-	res, err = Import(ImportOptions{Home: dst, Package: pkg, TargetRoot: target, TargetOS: "darwin"})
+	res, err = Import(context.Background(), ImportOptions{Home: dst, Package: pkg, TargetRoot: target, TargetOS: "darwin"})
 	if err != nil || res.Memory[0].Status != StatusKeptLocal {
 		t.Fatalf("memory kept-local: %v %+v", err, res.Memory)
 	}
@@ -194,7 +195,7 @@ func TestExportImportRoundTripToUnix(t *testing.T) {
 		t.Error("local memory must be kept")
 	}
 	// --no-memory ignores it entirely.
-	res, err = Import(ImportOptions{Home: dst, Package: pkg, TargetRoot: target, TargetOS: "darwin", SkipMemory: true})
+	res, err = Import(context.Background(), ImportOptions{Home: dst, Package: pkg, TargetRoot: target, TargetOS: "darwin", SkipMemory: true})
 	if err != nil || len(res.Memory) != 0 {
 		t.Fatalf("skip memory: %v %+v", err, res.Memory)
 	}
@@ -202,7 +203,7 @@ func TestExportImportRoundTripToUnix(t *testing.T) {
 	// Local changes => conflict, nothing written.
 	local := filepath.Join(wantDir, fixtureID+".jsonl")
 	mustWrite(t, local, append(got, []byte(`{"type":"user","note":"continued here"}`+"\n")...))
-	_, err = Import(ImportOptions{Home: dst, Package: pkg, TargetRoot: target, TargetOS: "darwin"})
+	_, err = Import(context.Background(), ImportOptions{Home: dst, Package: pkg, TargetRoot: target, TargetOS: "darwin"})
 	var ce *ConflictError
 	if !errors.As(err, &ce) {
 		t.Fatalf("expected conflict, got %v", err)
@@ -210,11 +211,11 @@ func TestExportImportRoundTripToUnix(t *testing.T) {
 	if b, _ := os.ReadFile(local); !strings.Contains(string(b), "continued here") {
 		t.Error("conflict must not modify the local session")
 	}
-	res, err = Import(ImportOptions{Home: dst, Package: pkg, TargetRoot: target, TargetOS: "darwin", Conflict: ConflictSkip})
+	res, err = Import(context.Background(), ImportOptions{Home: dst, Package: pkg, TargetRoot: target, TargetOS: "darwin", Conflict: ConflictSkip})
 	if err != nil || res.Sessions[0].Status != StatusSkipped {
 		t.Fatalf("skip: %v %+v", err, res)
 	}
-	res, err = Import(ImportOptions{Home: dst, Package: pkg, TargetRoot: target, TargetOS: "darwin", Conflict: ConflictOverwrite, Now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)})
+	res, err = Import(context.Background(), ImportOptions{Home: dst, Package: pkg, TargetRoot: target, TargetOS: "darwin", Conflict: ConflictOverwrite, Now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)})
 	if err != nil || res.Sessions[0].Status != StatusOverwritten {
 		t.Fatalf("overwrite: %v %+v", err, res)
 	}
@@ -249,7 +250,7 @@ func TestDryRunWritesNothing(t *testing.T) {
 	// Same root, same home, same OS: the content must be byte-identical.
 	tmp := t.TempDir()
 	dst := Home{Dir: filepath.Join(tmp, "h")}
-	res, err := Import(ImportOptions{Home: dst, Package: pkg, TargetRoot: tmp, TargetOS: "windows", DryRun: true})
+	res, err := Import(context.Background(), ImportOptions{Home: dst, Package: pkg, TargetRoot: tmp, TargetOS: "windows", DryRun: true})
 	if err != nil || len(res.Sessions) != 1 {
 		t.Fatalf("dry run: %v", err)
 	}
@@ -281,7 +282,7 @@ func TestImportDetectsTampering(t *testing.T) {
 	zr.Close()
 	os.WriteFile(pkg, buf.Bytes(), 0o644)
 	dst := Home{Dir: filepath.Join(t.TempDir(), "h")}
-	_, err := Import(ImportOptions{Home: dst, Package: pkg, TargetRoot: t.TempDir(), TargetOS: "darwin"})
+	_, err := Import(context.Background(), ImportOptions{Home: dst, Package: pkg, TargetRoot: t.TempDir(), TargetOS: "darwin"})
 	var hm *HashMismatchError
 	if !errors.As(err, &hm) {
 		t.Fatalf("expected hash mismatch, got %v", err)

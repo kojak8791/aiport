@@ -52,6 +52,11 @@ aiport/
 Rules:
 - **The core never prints and never reads stdin.** It returns data structures and errors.
   A TUI (Bubble Tea) or a desktop app (Wails) could later sit on top of the same core.
+- Long operations (`Export`, `Import`, `ReadTranscript`) take a `context.Context` and stop
+  cleanly when it is cancelled; `Export` and `Import` report `Progress` events (phase,
+  files, bytes) through an optional callback. The CLI cancels them on Ctrl-C.
+- `ReadTranscript` streams a session as simplified messages for display (blocks of text,
+  thinking, tool use/result; images without data; optional truncation). Read-only.
 - **Every command supports `--json`** for machine-readable output.
 - Paths are always handled with `path/filepath`, never by string concatenation.
   Mind separators, drive letters (`C:\`) and case sensitivity on Windows and macOS.

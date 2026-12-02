@@ -142,7 +142,8 @@ func renderFrame(kind animKind, t int, label string, p painter) []string {
 }
 
 // playWhile runs work while an animation plays on w, waits for both, and
-// erases the animation so that only the real output remains.
+// erases the animation so that only the real output remains. On Ctrl-C the
+// animation stops at once; work is expected to watch its own context.
 func playWhile(w io.Writer, p painter, kind animKind, label string, work func() error) error {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt)
@@ -194,9 +195,10 @@ func playWhile(w io.Writer, p painter, kind animKind, label string, work func() 
 				return err
 			}
 		case <-sig:
+			// The work is cancelled through its context: wait for it to
+			// clean up (e.g. remove a partial package) and report.
 			erase()
-			fmt.Fprint(w, "\x1b[?25h")
-			os.Exit(130)
+			return <-done
 		case <-tick.C:
 		}
 	}

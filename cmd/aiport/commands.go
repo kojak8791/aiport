@@ -5,6 +5,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"time"
@@ -221,7 +223,9 @@ func (a *app) cmdExport(args []string) error {
 		SkipFileHistory: *noHistory, SkipMemory: *noMemory, AiportVersion: version, ClaudeVersion: a.claudeVersion(),
 	}
 	var res *core.ExportResult
-	work := func() (err error) { res, err = core.Export(opts); return err }
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	work := func() (err error) { res, err = core.Export(ctx, opts); return err }
 	if a.anim {
 		err = playWhile(a.stdout, a.out, animTakeoff, "depart · "+pr.Name, work)
 	} else {
@@ -336,7 +340,9 @@ func (a *app) cmdImport(args []string) error {
 		Conflict: policy, SessionIDs: sessions, SkipMemory: *noMemory, DryRun: *dryRun,
 	}
 	var res *core.ImportResult
-	work := func() (err error) { res, err = core.Import(opts); return err }
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	work := func() (err error) { res, err = core.Import(ctx, opts); return err }
 	if a.anim && !*dryRun {
 		label := "land"
 		if m, err := core.ReadManifest(pos[0]); err == nil {

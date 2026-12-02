@@ -2,6 +2,7 @@ package core
 
 import (
 	"archive/zip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -33,6 +34,8 @@ type ExportOptions struct {
 	Now           time.Time
 	// SourceOS overrides runtime.GOOS (for tests).
 	SourceOS string
+	// Progress, if set, receives PhaseExport events.
+	Progress ProgressFunc
 }
 
 // ExportResult is returned by Export.
@@ -55,7 +58,9 @@ func (m *Manifest) MemoryFiles() int {
 
 // Export writes the sessions of a project to a new .aipt package. Session
 // files are stored byte-for-byte; nothing under ~/.claude is modified.
-func Export(opts ExportOptions) (*ExportResult, error) {
+// Cancelling ctx stops the export and removes the partial package.
+func Export(ctx context.Context, opts ExportOptions) (*ExportResult, error) {
+	ctx = orBackground(ctx)
 	p := opts.Project
 	if p == nil {
 		return nil, errors.New("export: no project")
@@ -121,34 +126,49 @@ func Export(opts ExportOptions) (*ExportResult, error) {
 		}
 	}()
 
-	zw := zip.NewWriter(tmp)
+	// Collect first, so that the totals are known before packing.
+	var items []exportItem
 	for _, s := range sessions {
-		zpath := "sessions/" + s.ID + ".jsonl"
-		mf, err := addFile(zw, s.Path, zpath, KindSession, s.ID)
-		if err != nil {
-			return nil, err
-		}
-		m.Files = append(m.Files, mf)
-		m.Sessions = append(m.Sessions, ManifestSession{
-			SessionID: s.ID, Path: zpath, Size: mf.Size, SHA256: mf.SHA256,
-			FirstTimestamp: s.First, LastTimestamp: s.Last, Models: s.Models,
-			Title: s.Title, GitBranch: s.GitBranch, ClaudeVersion: s.ClaudeVersion,
-		})
-		dataDir := filepath.Join(p.Dir, s.ID)
-		if err := addTree(zw, dataDir, "sessions/"+s.ID, KindSessionData, s.ID, &m.Files); err != nil {
+		items = append(items, exportItem{src: s.Path, zpath: "sessions/" + s.ID + ".jsonl", kind: KindSession, id: s.ID, size: s.Size, session: s})
+		if items, err = collectTree(items, filepath.Join(p.Dir, s.ID), "sessions/"+s.ID, KindSessionData, s.ID); err != nil {
 			return nil, err
 		}
 		if !opts.SkipFileHistory {
 			fh := filepath.Join(opts.Home.FileHistoryDir(), s.ID)
-			if err := addTree(zw, fh, "file-history/"+s.ID, KindFileHistory, s.ID, &m.Files); err != nil {
+			if items, err = collectTree(items, fh, "file-history/"+s.ID, KindFileHistory, s.ID); err != nil {
 				return nil, err
 			}
 		}
 	}
 	if !opts.SkipMemory {
-		if err := addTree(zw, filepath.Join(p.Dir, "memory"), memoryZipDir, KindMemory, "", &m.Files); err != nil {
+		if items, err = collectTree(items, filepath.Join(p.Dir, "memory"), memoryZipDir, KindMemory, ""); err != nil {
 			return nil, err
 		}
+	}
+	var total int64
+	for _, it := range items {
+		total += it.size
+	}
+
+	tr := startPhase(ctx, opts.Progress, PhaseExport, len(items), total)
+	zw := zip.NewWriter(tmp)
+	for _, it := range items {
+		mf, err := addFile(zw, it, tr)
+		if err != nil {
+			return nil, err
+		}
+		m.Files = append(m.Files, mf)
+		if s := it.session; s != nil {
+			m.Sessions = append(m.Sessions, ManifestSession{
+				SessionID: s.ID, Path: mf.Path, Size: mf.Size, SHA256: mf.SHA256,
+				FirstTimestamp: s.First, LastTimestamp: s.Last, Models: s.Models,
+				Title: s.Title, GitBranch: s.GitBranch, ClaudeVersion: s.ClaudeVersion,
+			})
+		}
+		tr.fileDone()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	mdata, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
@@ -182,12 +202,20 @@ func Export(opts ExportOptions) (*ExportResult, error) {
 	return res, nil
 }
 
-func addTree(zw *zip.Writer, root, zroot, kind, id string, files *[]ManifestFile) error {
+// exportItem is one file to pack.
+type exportItem struct {
+	src, zpath, kind, id string
+	size                 int64
+	session              *SessionInfo // set for the main transcript
+}
+
+// collectTree appends the regular files under root (if it exists) to items.
+func collectTree(items []exportItem, root, zroot, kind, id string) ([]exportItem, error) {
 	st, err := os.Stat(root)
 	if err != nil || !st.IsDir() {
-		return nil // optional
+		return items, nil // optional
 	}
-	return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -198,17 +226,18 @@ func addTree(zw *zip.Writer, root, zroot, kind, id string, files *[]ManifestFile
 		if err != nil {
 			return err
 		}
-		mf, err := addFile(zw, p, path.Join(zroot, filepath.ToSlash(rel)), kind, id)
-		if err != nil {
-			return err
+		var size int64
+		if fi, err := d.Info(); err == nil {
+			size = fi.Size()
 		}
-		*files = append(*files, mf)
+		items = append(items, exportItem{src: p, zpath: path.Join(zroot, filepath.ToSlash(rel)), kind: kind, id: id, size: size})
 		return nil
 	})
+	return items, err
 }
 
-func addFile(zw *zip.Writer, src, zpath, kind, id string) (ManifestFile, error) {
-	f, err := os.Open(src)
+func addFile(zw *zip.Writer, it exportItem, tr *tracker) (ManifestFile, error) {
+	f, err := os.Open(it.src)
 	if err != nil {
 		return ManifestFile{}, err
 	}
@@ -217,18 +246,21 @@ func addFile(zw *zip.Writer, src, zpath, kind, id string) (ManifestFile, error) 
 	if err != nil {
 		return ManifestFile{}, err
 	}
-	hdr := &zip.FileHeader{Name: zpath, Method: zip.Deflate, Modified: st.ModTime()}
+	hdr := &zip.FileHeader{Name: it.zpath, Method: zip.Deflate, Modified: st.ModTime()}
 	w, err := zw.CreateHeader(hdr)
 	if err != nil {
 		return ManifestFile{}, err
 	}
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(w, h), f)
+	n, err := io.Copy(io.MultiWriter(w, h), tr.reader(f, it.zpath))
 	if err != nil {
-		return ManifestFile{}, fmt.Errorf("reading %s: %w", src, err)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return ManifestFile{}, err
+		}
+		return ManifestFile{}, fmt.Errorf("reading %s: %w", it.src, err)
 	}
 	return ManifestFile{
-		Path: zpath, Kind: kind, SessionID: id, Size: n,
+		Path: it.zpath, Kind: it.kind, SessionID: it.id, Size: n,
 		SHA256: hex.EncodeToString(h.Sum(nil)), ModTime: st.ModTime().UTC(),
 	}, nil
 }

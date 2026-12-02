@@ -100,6 +100,9 @@ func (a *app) run(args []string) int {
 		return 2
 	case errors.Is(err, errReported):
 		return 1
+	case errors.Is(err, context.Canceled):
+		fmt.Fprintf(a.stderr, "%s interrupted\n", a.errPainter().s(sRed, "✗ aiport "+cmd+":"))
+		return 130
 	default:
 		fmt.Fprintf(a.stderr, "%s %v\n", a.errPainter().s(sRed, "✗ aiport "+cmd+":"), err)
 		return 1

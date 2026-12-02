@@ -2,6 +2,7 @@ package core
 
 import (
 	"archive/zip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -68,6 +69,9 @@ type ImportOptions struct {
 	SkipMemory bool
 	DryRun     bool
 	Now        time.Time
+	// Progress, if set, receives PhaseVerify, PhaseCompare and PhaseWrite
+	// events (PhaseWrite only when files are actually written).
+	Progress ProgressFunc
 }
 
 // StatusKeptLocal: a memory file exists locally with different content and
@@ -179,7 +183,13 @@ func FindTargetRoot(m *Manifest, projects []*Project, cwd string) (string, error
 
 // Import verifies a package and installs its sessions for a local clone,
 // rewriting paths for this machine.
-func Import(opts ImportOptions) (*ImportResult, error) {
+//
+// Cancelling ctx before the write phase leaves the disk untouched. During the
+// write phase every file is still written atomically, but the files written
+// so far stay (res.FilesWritten counts them): transcripts are written last,
+// and importing the same package again completes the job.
+func Import(ctx context.Context, opts ImportOptions) (*ImportResult, error) {
+	ctx = orBackground(ctx)
 	zr, err := zip.OpenReader(opts.Package)
 	if err != nil {
 		return nil, fmt.Errorf("%s is not a valid .aipt package: %w", opts.Package, err)
@@ -219,6 +229,7 @@ func Import(opts ImportOptions) (*ImportResult, error) {
 	}
 	known := map[string]bool{manifestName: true}
 	var files []ManifestFile
+	var verifyBytes int64
 	for _, mf := range m.Files {
 		if err := validatePackagePath(mf); err != nil {
 			return nil, err
@@ -235,14 +246,19 @@ func Import(opts ImportOptions) (*ImportResult, error) {
 		if !ok {
 			return nil, fmt.Errorf("package is incomplete: %s is missing", mf.Path)
 		}
-		sum, err := hashZipFile(zf)
+		verifyBytes += int64(zf.UncompressedSize64)
+		files = append(files, mf)
+	}
+	tr := startPhase(ctx, opts.Progress, PhaseVerify, len(files), verifyBytes)
+	for _, mf := range files {
+		sum, err := hashZipFile(entries[mf.Path], tr)
 		if err != nil {
 			return nil, err
 		}
 		if sum != mf.SHA256 {
 			return nil, &HashMismatchError{Path: mf.Path}
 		}
-		files = append(files, mf)
+		tr.fileDone()
 	}
 	for name := range entries {
 		if !known[name] && !strings.HasSuffix(name, "/") {
@@ -308,6 +324,15 @@ func Import(opts ImportOptions) (*ImportResult, error) {
 	}
 	var plans []plan
 	var conflicts []string
+	var compareFiles int
+	var compareBytes int64
+	for _, ms := range m.Sessions {
+		if selected[ms.SessionID] && fileExists(filepath.Join(targetDir, ms.SessionID+".jsonl")) {
+			compareFiles++
+			compareBytes += int64(entries[ms.Path].UncompressedSize64)
+		}
+	}
+	tr = startPhase(ctx, opts.Progress, PhaseCompare, compareFiles, compareBytes)
 	for _, ms := range m.Sessions {
 		if !selected[ms.SessionID] {
 			continue
@@ -316,9 +341,10 @@ func Import(opts ImportOptions) (*ImportResult, error) {
 		status := StatusImported
 		if _, err := os.Stat(dst); err == nil {
 			h := sha256.New()
-			if err := rewriteZipEntry(entries[ms.Path], h, rw, ms.Path, nil); err != nil {
+			if err := rewriteZipEntry(entries[ms.Path], h, rw, ms.Path, nil, tr); err != nil {
 				return nil, err
 			}
+			tr.fileDone()
 			local, err := hashFile(dst)
 			if err != nil {
 				return nil, err
@@ -373,6 +399,9 @@ func Import(opts ImportOptions) (*ImportResult, error) {
 	if opts.DryRun {
 		return res, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	// Pass 2: write.
 	if err := os.MkdirAll(targetDir, 0o755); err != nil {
@@ -390,6 +419,14 @@ func Import(opts ImportOptions) (*ImportResult, error) {
 	// Data files first, transcripts last: a session becomes visible to
 	// Claude Code only once everything it refers to is in place.
 	sort.SliceStable(files, func(i, j int) bool { return files[i].Kind != KindSession && files[j].Kind == KindSession })
+	type write struct {
+		mf      ManifestFile
+		dst     string
+		rewrite bool
+		backup  bool
+	}
+	var writes []write
+	var writeBytes int64
 	for _, mf := range files {
 		st := status[mf.SessionID]
 		if mf.Kind == KindMemory {
@@ -402,44 +439,60 @@ func Import(opts ImportOptions) (*ImportResult, error) {
 			continue
 		}
 		dst, rewrite := destinationFor(mf, opts.Home, targetDir)
-		exists := fileExists(dst)
-		if exists {
+		backup := false
+		if fileExists(dst) {
 			switch {
 			case mf.Kind == KindSession && st == StatusUnchanged:
 				continue
 			case st == StatusOverwritten:
-				rel, _ := filepath.Rel(opts.Home.Dir, dst)
-				if err := copyFile(dst, filepath.Join(backupRoot, rel)); err != nil {
-					return res, fmt.Errorf("backing up %s: %w", dst, err)
-				}
-				res.BackupDir = backupRoot
+				backup = true
 			default:
 				// Additive only: keep what is already there.
 				continue
 			}
 		}
-		zf := entries[mf.Path]
+		writes = append(writes, write{mf: mf, dst: dst, rewrite: rewrite, backup: backup})
+		writeBytes += int64(entries[mf.Path].UncompressedSize64)
+	}
+
+	tr = startPhase(ctx, opts.Progress, PhaseWrite, len(writes), writeBytes)
+	for _, wr := range writes {
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
+		if wr.backup {
+			rel, _ := filepath.Rel(opts.Home.Dir, wr.dst)
+			if err := copyFile(wr.dst, filepath.Join(backupRoot, rel)); err != nil {
+				return res, fmt.Errorf("backing up %s: %w", wr.dst, err)
+			}
+			res.BackupDir = backupRoot
+		}
+		zf := entries[wr.mf.Path]
 		var warns []Warning
 		// Imported files get the current time as mtime, not the original one:
 		// Claude Code deletes transcripts older than cleanupPeriodDays (30 by
 		// default, judged by mtime) when it starts.
-		err := writeAtomic(dst, time.Time{}, func(w io.Writer) error {
-			if rewrite {
-				return rewriteZipEntry(zf, w, rw, mf.Path, &warns)
+		err := writeAtomic(wr.dst, time.Time{}, func(w io.Writer) error {
+			if wr.rewrite {
+				return rewriteZipEntry(zf, w, rw, wr.mf.Path, &warns, tr)
 			}
 			rc, err := zf.Open()
 			if err != nil {
 				return err
 			}
 			defer rc.Close()
-			_, err = io.Copy(w, rc)
+			_, err = io.Copy(w, tr.reader(rc, wr.mf.Path))
 			return err
 		})
 		if err != nil {
-			return res, fmt.Errorf("writing %s: %w", dst, err)
+			if ctx.Err() != nil {
+				return res, ctx.Err()
+			}
+			return res, fmt.Errorf("writing %s: %w", wr.dst, err)
 		}
 		res.Warnings = append(res.Warnings, warns...)
 		res.FilesWritten++
+		tr.fileDone()
 	}
 	return res, nil
 }
@@ -554,13 +607,13 @@ func findProjectDir(home Home, dirName string) string {
 	return ""
 }
 
-func rewriteZipEntry(zf *zip.File, w io.Writer, rw *Rewriter, name string, warns *[]Warning) error {
+func rewriteZipEntry(zf *zip.File, w io.Writer, rw *Rewriter, name string, warns *[]Warning, tr *tracker) error {
 	rc, err := zf.Open()
 	if err != nil {
 		return err
 	}
 	defer rc.Close()
-	return rewriteStream(rc, w, rw, name, warns)
+	return rewriteStream(tr.reader(rc, name), w, rw, name, warns)
 }
 
 // rewriteStream copies a JSONL stream rewriting paths line by line. Lines
@@ -585,13 +638,13 @@ func rewriteStream(r io.Reader, w io.Writer, rw *Rewriter, name string, warns *[
 	})
 }
 
-func hashZipFile(zf *zip.File) (string, error) {
+func hashZipFile(zf *zip.File, tr *tracker) (string, error) {
 	rc, err := zf.Open()
 	if err != nil {
 		return "", err
 	}
 	defer rc.Close()
-	return hashReader(rc, sha256.New())
+	return hashReader(tr.reader(rc, zf.Name), sha256.New())
 }
 
 func hashFile(p string) (string, error) {
