@@ -9,12 +9,12 @@ import (
 	"time"
 )
 
-// The plane, facing right.
+// The plane, facing right, seen from the side: the wing is the "==" along
+// the fuselage, which rests directly on the runway.
 var planeSprite = []string{
 	` _`,
 	`| \______`,
-	`'-=______>`,
-	`   \_\`,
+	`'-=__==__>`,
 }
 
 const (
@@ -141,12 +141,15 @@ func renderFrame(kind animKind, t int, label string, p painter) []string {
 	return lines
 }
 
+// notifyInterrupt relays Ctrl-C to c; tests replace it.
+var notifyInterrupt = func(c chan<- os.Signal) { signal.Notify(c, os.Interrupt) }
+
 // playWhile runs work while an animation plays on w, waits for both, and
 // erases the animation so that only the real output remains. On Ctrl-C the
 // animation stops at once; work is expected to watch its own context.
 func playWhile(w io.Writer, p painter, kind animKind, label string, work func() error) error {
 	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, os.Interrupt)
+	notifyInterrupt(sig)
 	defer signal.Stop(sig)
 
 	done := make(chan error, 1)
@@ -198,6 +201,9 @@ func playWhile(w io.Writer, p painter, kind animKind, label string, work func() 
 			// The work is cancelled through its context: wait for it to
 			// clean up (e.g. remove a partial package) and report.
 			erase()
+			if finished { // the work is already over: just stop the show
+				return err
+			}
 			return <-done
 		case <-tick.C:
 		}

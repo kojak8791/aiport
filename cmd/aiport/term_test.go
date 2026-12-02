@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -71,7 +72,7 @@ func TestAnimationFrames(t *testing.T) {
 	if last := renderFrame(animTakeoff, animFrames-1, "x", painter{}); strings.TrimSpace(strings.Join(last[:sceneH-1], "")) != "" {
 		t.Error("plane still visible at the end of the takeoff")
 	}
-	if last := renderFrame(animLanding, animFrames-1, "x", painter{}); !strings.Contains(last[sceneH-2], `\_\`) {
+	if last := renderFrame(animLanding, animFrames-1, "land · demo", painter{}); !strings.Contains(last[sceneH-2], `==__>`) {
 		t.Error("plane not on the ground at the end of the landing")
 	}
 }
@@ -88,5 +89,45 @@ func TestPlayWhileErasesAndPropagatesErrors(t *testing.T) {
 	boom := errors.New("boom")
 	if err := playWhile(&b, painter{}, animLanding, "x", func() error { return boom }); !errors.Is(err, boom) {
 		t.Errorf("err = %v", err)
+	}
+}
+
+func TestPlayWhileInterrupt(t *testing.T) {
+	var sig chan<- os.Signal
+	orig := notifyInterrupt
+	notifyInterrupt = func(c chan<- os.Signal) { sig = c }
+	defer func() { notifyInterrupt = orig }()
+
+	// Ctrl-C after the work is over must not wait for it again (it used to hang).
+	res := make(chan error, 1)
+	go func() {
+		res <- playWhile(&bytes.Buffer{}, painter{}, animTakeoff, "x", func() error {
+			go func() { time.Sleep(3 * animDelay); sig <- os.Interrupt }()
+			return nil
+		})
+	}()
+	select {
+	case err := <-res:
+		if err != nil {
+			t.Errorf("err = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("playWhile hung after Ctrl-C")
+	}
+
+	// Ctrl-C while the work runs: the animation stops and its result is returned.
+	stopped := errors.New("stopped")
+	release := make(chan struct{})
+	go func() {
+		res <- playWhile(&bytes.Buffer{}, painter{}, animLanding, "x", func() error {
+			sig <- os.Interrupt
+			<-release
+			return stopped
+		})
+	}()
+	time.Sleep(2 * animDelay)
+	close(release)
+	if err := <-res; !errors.Is(err, stopped) {
+		t.Errorf("err = %v, want the work's error", err)
 	}
 }
